@@ -60,6 +60,7 @@ extern void *dlopen(const char *filename, int flag);
 
 #define LOG_PATH           "/tmp/navi_tbt_guard.log"
 #define FLAG_PATH          "/tmp/aa_nav_active"
+#define SESSION_FLAG_PATH  "/tmp/aa_session_active"
 #define COMPASS_PATH       "/tmp/oem_compass"
 #define SEARCH_PATH        "/tmp/oem_searching"
 
@@ -235,6 +236,23 @@ static i32 is_aa_nav_active(void) {
     return (n == 1 && c == '1') ? 1 : 0;
 }
 
+static i32 is_aa_session_active(void) {
+    i32 fd = sys3(__NR_open, (i32)SESSION_FLAG_PATH, O_RDONLY, 0);
+    if (fd < 0) return 0;
+    char c = 0;
+    i32 n = sys3(__NR_read, fd, (i32)&c, 1);
+    sys1(__NR_close, fd);
+    return (n == 1 && c == '1') ? 1 : 0;
+}
+
+static void clear_aa_session_flag(void) {
+    i32 fd = sys3(__NR_open, (i32)SESSION_FLAG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return;
+    static const char s[2] = { '0', '\n' };
+    sys3(__NR_write, fd, (i32)s, 2);
+    sys1(__NR_close, fd);
+}
+
 static void clear_aa_nav_active_flag(void) {
     i32 fd = sys3(__NR_open, (i32)FLAG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) return;
@@ -298,6 +316,8 @@ static fn_dbus_iter_getfix_t g_dbus_iter_get_fixed    = 0;
 static i32                   g_dbus_resolved          = 0;
 static volatile i32          g_pass_49b_log_cnt       = 0;
 static volatile i32          g_prev_aa_active         = 0;
+static volatile i32          g_prev_aa_session        = 0;
+static volatile i32          g_oem_route_override     = 0;
 static volatile i32          g_oem_searching          = 0;
 static volatile u32          g_fake_serial            = 0x70000000U;
 static volatile i32          g_guard_enabled          = 0;
@@ -438,21 +458,40 @@ static void log_pass_49b(const char *tag, u8 opcode) {
     }
 }
 
-static void enable_appnavi_tts_now(const char *reason) {
+static void set_appnavi_tts_enabled(i32 enable, const char *reason) {
     if (!g_appnavi_v24_verified) return;
     u8 *main_app = *(u8 * const *)0x085fff00U;
     if ((u32)main_app >= 0x08000000U) {
         volatile i32 *p_en = (volatile i32 *)(main_app + 0x330);
-        if (*p_en == 0) {
-            *p_en = 1;
+        i32 target = enable ? 1 : 0;
+        if (*p_en != target) {
+            *p_en = target;
             char buf[192];
             char *p = put_ts(buf);
-            p = put_str(p, "GUARD_UNMUTE_TTS reason=");
+            p = put_str(p, target ? "GUARD_UNMUTE_TTS reason=" : "GUARD_MUTE_TTS reason=");
             p = put_str(p, reason);
             p = put_char(p, '\n');
             log_line(buf, (i32)(p - buf));
         }
     }
+}
+
+static void enable_appnavi_tts_now(const char *reason) {
+    set_appnavi_tts_enabled(1, reason);
+}
+
+static void sync_oem_tts_for_aa_session(void) {
+    i32 session = is_aa_session_active();
+    i32 prev = g_prev_aa_session;
+    if (session) {
+        if (!g_oem_route_override) {
+            set_appnavi_tts_enabled(0, "AA_SESSION_ACTIVE");
+        }
+    } else if (prev) {
+        g_oem_route_override = 0;
+        set_appnavi_tts_enabled(1, "AA_SESSION_1_TO_0");
+    }
+    g_prev_aa_session = session;
 }
 
 __attribute__((constructor))
@@ -515,6 +554,9 @@ void _ZN13AppEngineBase16NotifyUISHCommonER5Event(void *this_ptr, void *ev) {
     resolve_uish_syms();
     if (ev && g_ev_get_id && g_ev_get_cmd) {
         if (g_ev_get_id(ev) == 0xAFD && g_ev_get_cmd(ev) == 1) {
+            g_oem_route_override = 1;
+            g_prev_aa_session = 0;
+            clear_aa_session_flag();
             enable_appnavi_tts_now("EVT_SET_ROUTE_GUIDE=1");
             g_prev_aa_active = 0;
             g_oem_searching = 0;
@@ -570,6 +612,7 @@ i32 write(i32 fd, const void *buf, u32 count) {
 
         /* Pass through "경로 탐색중" (0x115 byte[0] == 0x09) and pause AA TX first */
         if (id == 0x115U && d[0] == 0x09U) {
+            g_oem_route_override = 1;
             enable_appnavi_tts_now("CAN_0x115_SEARCHING");
             g_oem_searching = 1;
             write_oem_searching_flag(1);
@@ -591,15 +634,18 @@ i32 write(i32 fd, const void *buf, u32 count) {
             log_line(lbuf, (i32)(p - lbuf));
         }
 
-        if ((id == 0x115U || id == 0x123U || id == 0x506U) && check_aa_active_with_edge()) {
-            char lbuf[128];
-            char *p = put_ts(lbuf);
-            p = put_str(p, "GUARD_DROP_CAN ID=0x");
-            p = put_hex_digit(p, id >> 8);
-            p = put_hex8(p, (u8)id);
-            p = put_char(p, '\n');
-            log_line(lbuf, (i32)(p - lbuf));
-            return 16;
+        if (id == 0x115U || id == 0x123U || id == 0x506U) {
+            sync_oem_tts_for_aa_session();
+            if (check_aa_active_with_edge()) {
+                char lbuf[128];
+                char *p = put_ts(lbuf);
+                p = put_str(p, "GUARD_DROP_CAN ID=0x");
+                p = put_hex_digit(p, id >> 8);
+                p = put_hex8(p, (u8)id);
+                p = put_char(p, '\n');
+                log_line(lbuf, (i32)(p - lbuf));
+                return 16;
+            }
         }
     }
     if (!g_real_write) g_real_write = (fn_write_t)dlsym(RTLD_NEXT, "write");
@@ -614,6 +660,7 @@ i32 dbus_connection_send(void *conn, void *msg, u32 *serial) {
     resolve_dbus_syms();
     u8 op = 0xFFU;
     if (g_guard_enabled && msg && is_cantp_0x49b_msg(msg, &op)) {
+        sync_oem_tts_for_aa_session();
         if (check_aa_active_with_edge()) {
             log_simple("GUARD_DROP_0x49B_SEND");
             if (serial) *serial = 1U;
@@ -629,6 +676,7 @@ void *dbus_connection_send_with_reply_and_block(void *conn, void *msg, i32 timeo
     resolve_dbus_syms();
     u8 op = 0xFFU;
     if (g_guard_enabled && msg && is_cantp_0x49b_msg(msg, &op)) {
+        sync_oem_tts_for_aa_session();
         if (check_aa_active_with_edge()) {
             log_simple("GUARD_DROP_0x49B_BLOCK");
             if (g_dbus_get_serial && g_dbus_set_serial && g_dbus_get_serial(msg) == 0U) {

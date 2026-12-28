@@ -60,6 +60,7 @@ extern void *dlopen(const char *filename, int flag);
 
 #define LOG_PATH             "/tmp/aa_hud_bridge.log"
 #define FLAG_PATH            "/tmp/aa_nav_active"
+#define SESSION_FLAG_PATH    "/tmp/aa_session_active"
 #define COMPASS_PATH         "/tmp/oem_compass"
 #define SEARCH_PATH          "/tmp/oem_searching"
 
@@ -315,6 +316,14 @@ static void log_raw_hex(const char *tag, const u8 *pay, i32 len) {
 
 static void write_nav_active_flag(i32 active) {
     i32 fd = sys3(__NR_open, (i32)FLAG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return;
+    const char *s = active ? "1\n" : "0\n";
+    sys3(__NR_write, fd, (i32)s, 2);
+    sys1(__NR_close, fd);
+}
+
+static void write_aa_session_flag(i32 active) {
+    i32 fd = sys3(__NR_open, (i32)SESSION_FLAG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) return;
     const char *s = active ? "1\n" : "0\n";
     sys3(__NR_write, fd, (i32)s, 2);
@@ -3193,6 +3202,7 @@ void _ZN21CAndroidAutoInterface25appRequestNaviFocusChangeEb(void *this_ptr, u8 
         g_have_real_dest = 0;
         q_unlock();
         write_nav_active_flag(0);
+        write_aa_session_flag(0);
         log_simple("OEM_NAVI_TAKEOVER_REQ enable=1");
     }
     if (g_real_app_req_nav_focus) {
@@ -3359,6 +3369,7 @@ static void handle_aa_session_teardown(const char *reason) {
         write_nav_active_flag(0);
         write_oem_searching_flag(0);
     }
+    write_aa_session_flag(0);
 }
 
 void _ZN21CAndroidAutoInterface16deinitProjectionEv(void *this_ptr) {
@@ -3551,6 +3562,7 @@ void _ZN20ProtocolEndpointBase15onChannelOpenedEh(void *this_ptr, u8 chan) {
         }
         q_unlock();
         ensure_cantp_worker();
+        write_aa_session_flag(1);
         if (do_reclear) {
             emit_idle_clear("RECLEAR_ON_NAV_RECONNECT");
         }
@@ -3598,6 +3610,7 @@ void _ZN20ProtocolEndpointBase15onChannelClosedEh(void *this_ptr, u8 chan) {
         }
     }
     if (this_ptr != 0 && this_ptr == g_nav_ep) {
+        write_aa_session_flag(0);
         g_started_ep = 0;
         g_boot_complete_sent = 0;
         g_oem_navi_took_over = 0;
