@@ -721,6 +721,15 @@ void *dbus_connection_send_with_reply_and_block(void *conn, void *msg, i32 timeo
     return 0;
 }
 
+#ifdef NAVI_GUARD_TEST_HOOK
+/* Unit-test only (compiled ONLY into libnavi_tbt_guard_test.so): lets the mock
+ * harness simulate APPNAVI_v24 memory (+0x330) so the AA session mute state
+ * machine can be exercised without the real AppNavi binary. Not in release .so. */
+void navi_guard_test_set_v24_verified(i32 v) {
+    g_appnavi_v24_verified = v ? 1 : 0;
+}
+#endif
+
 /* 7. Engine handshake version bridge: allow G80 2018 APPNAVI_v24 to initialize any
  *    ABI-compatible DH/G80 LIBIENGINE1.so (fixes SIGSEGV at 0x080f1f00 when vc == NULL). */
 static void resolve_eng_ver_syms(void) {

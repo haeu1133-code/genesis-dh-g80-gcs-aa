@@ -192,6 +192,14 @@ static char read_active_flag(void) {
     return (c == EOF) ? '?' : (char)c;
 }
 
+static char read_session_flag(void) {
+    FILE *f = fopen("/tmp/aa_session_active", "r");
+    if (!f) return '?';
+    int c = fgetc(f);
+    fclose(f);
+    return (c == EOF) ? '?' : (char)c;
+}
+
 static void write_compass_byte(u8 b) {
     int fd = open("/tmp/oem_compass", O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd >= 0) {
@@ -412,6 +420,11 @@ int main(void) {
     _ZN24NavigationStatusEndpoint16addDiscoveryInfoEP24ServiceDiscoveryResponse(&ep, NULL);
     _ZN20ProtocolEndpointBase15onChannelOpenedEh(&ep, 8);
     usleep(100000);
+    if (read_session_flag() != '1') {
+        printf("FAIL: AA nav channel open did not set /tmp/aa_session_active=1 (got %c)!\n", read_session_flag());
+        return 1;
+    }
+    printf("PASS: AA nav channel open set /tmp/aa_session_active=1\n");
 
     u8 b[256]; i32 bl = 0;
 
@@ -535,6 +548,9 @@ int main(void) {
     _ZN21CAndroidAutoInterface25appRequestNaviFocusChangeEb(&ctrl, 1);
     _ZN10Controller18setNavigationFocusE12NavFocusType(&ctrl, 1);
     if (read_active_flag() != '0') { printf("FAIL: flag not cleared on handoff!\n"); return 1; }
+    if (read_session_flag() != '0') {
+        printf("FAIL: stock Navi takeover did not clear /tmp/aa_session_active=0 (got %c)!\n", read_session_flag()); return 1;
+    }
     hex_to_bytes("0802", b, &bl); send_msg(&ep, 0x8003, b, bl); /* trailing INACTIVE */
     usleep(550000);
     if (mock_dbus_get_cantp_calls() != c_handoff) {
@@ -983,6 +999,10 @@ int main(void) {
     if (read_active_flag() != '0') {
         printf("FAIL: Test 9 teardown left /tmp/aa_nav_active=%c!\n", read_active_flag()); return 1;
     }
+    if (read_session_flag() != '0') {
+        printf("FAIL: Test 9 teardown left /tmp/aa_session_active=%c!\n", read_session_flag()); return 1;
+    }
+    printf("PASS: AA session teardown cleared /tmp/aa_session_active=0\n");
     if (fake_get_real_deinit_proj_calls() != 1 ||
         fake_get_real_gal_shutdown_calls() != 1 ||
         fake_get_real_aa_main_shutdown_calls() != 1) {
@@ -995,6 +1015,9 @@ int main(void) {
     _ZN24NavigationStatusEndpoint16addDiscoveryInfoEP24ServiceDiscoveryResponse(&ep, NULL);
     _ZN20ProtocolEndpointBase15onChannelOpenedEh(&ep, 8);
     usleep(600000);
+    if (read_session_flag() != '1') {
+        printf("FAIL: Test 9 reconnect did not set /tmp/aa_session_active=1 (got %c)!\n", read_session_flag()); return 1;
+    }
     /* Brand new AA route with road name "테헤란로" */
     hex_to_bytes("0801", b, &bl); send_msg(&ep, 0x8003, b, bl);
     {
@@ -1013,6 +1036,10 @@ int main(void) {
 
     _ZN20ProtocolEndpointBase15onChannelClosedEh(&ep, 8);
     usleep(100000);
+    if (read_session_flag() != '0') {
+        printf("FAIL: AA nav channel close did not clear /tmp/aa_session_active=0 (got %c)!\n", read_session_flag()); return 1;
+    }
+    printf("PASS: AA nav channel close cleared /tmp/aa_session_active=0\n");
 
     if (fake_get_real_route_v2_calls() != 0) {
         printf("FAIL: g_real_route_msg called for v2!\n"); return 1;

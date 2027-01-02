@@ -60,40 +60,50 @@ if [ "$SKIP_TESTS" != "1" ]; then
     gcc -m32 -O2 -L"$BUILD_TMP" -Wl,-rpath,"$BUILD_TMP" -Wl,--no-as-needed \
         -o "$BUILD_TMP/test_bridge_harness" "$SCRIPT_DIR/test_bridge_harness.c" \
         -lfake_receiver -lmock_dbus -lpthread
-    rm -f /tmp/aa_hud_bridge.log /tmp/aa_nav_active /tmp/oem_compass /tmp/oem_searching
+    rm -f /tmp/aa_hud_bridge.log /tmp/aa_nav_active /tmp/aa_session_active /tmp/oem_compass /tmp/oem_searching
     LD_PRELOAD="$BUILD_TMP/libaa_hud_bridge.so" "$BUILD_TMP/test_bridge_harness"
 
     echo "=== 6. Unit Test: libnavi_tbt_guard.so (mock env) ==="
     gcc -m32 -shared -fPIC -O2 -Wl,-soname,libmock_guard_env.so -o "$BUILD_TMP/libmock_guard_env.so" "$SCRIPT_DIR/mock_guard_env.c"
     gcc -m32 -O2 -rdynamic -L"$BUILD_TMP" -Wl,-rpath,"$BUILD_TMP" -Wl,--no-as-needed \
         -o "$BUILD_TMP/test_guard_harness" "$SCRIPT_DIR/test_guard_harness.c" -lmock_guard_env
-    rm -f /tmp/navi_tbt_guard.log /tmp/aa_nav_active /tmp/oem_compass /tmp/oem_searching
+    rm -f /tmp/navi_tbt_guard.log /tmp/aa_nav_active /tmp/aa_session_active /tmp/oem_compass /tmp/oem_searching
     LD_PRELOAD="$BUILD_TMP/libnavi_tbt_guard.so" "$BUILD_TMP/test_guard_harness"
+
+    echo "=== 6b. Unit Test: AA session OEM TTS mute state machine (test-hook build) ==="
+    gcc -m32 -march=i686 -shared -fPIC -nostdlib -fno-stack-protector -fno-asynchronous-unwind-tables \
+        -fno-builtin -fno-tree-loop-distribute-patterns -O2 -DNAVI_GUARD_TEST_HOOK \
+        -Wl,--hash-style=both -Wl,-soname,libnavi_tbt_guard_test.so \
+        -L"$BUILD_TMP" -Wl,-rpath,'$ORIGIN' -o "$BUILD_TMP/libnavi_tbt_guard_test.so" \
+        "$SCRIPT_DIR/navi_tbt_guard.c" -l:libdl.so.2
+    rm -f /tmp/navi_tbt_guard.log /tmp/aa_nav_active /tmp/aa_session_active /tmp/oem_compass /tmp/oem_searching
+    LD_PRELOAD="$BUILD_TMP/libnavi_tbt_guard_test.so" "$BUILD_TMP/test_guard_harness" | tee "$BUILD_TMP/mute_test.log"
+    grep -q "AA_SESSION_MUTE_UNIT_TEST_PASS" "$BUILD_TMP/mute_test.log"
 
     DBUS32="/usr/lib/i386-linux-gnu/libdbus-1.so.3"
     if [ -f "$DBUS32" ]; then
         echo "=== 7. REAL 32-bit libdbus-1.so.3 Test (DBUS_FATAL_WARNINGS=1) ==="
         gcc -m32 -O2 -Wl,--no-as-needed -o "$BUILD_TMP/test_guard_real_dbus" "$SCRIPT_DIR/test_guard_real_dbus.c" "$DBUS32"
-        rm -f /tmp/navi_tbt_guard.log /tmp/aa_nav_active
+        rm -f /tmp/navi_tbt_guard.log /tmp/aa_nav_active /tmp/aa_session_active
         DBUS_FATAL_WARNINGS=1 LD_PRELOAD="$BUILD_TMP/libnavi_tbt_guard.so" "$BUILD_TMP/test_guard_real_dbus"
 
         echo "=== 8. REAL libdbus-1.so.3 0x49B DROP vs 0x483 PASS Test ==="
         gcc -m32 -shared -fPIC -O2 -Wl,-soname,libmock_block_only.so -o "$BUILD_TMP/libmock_block_only.so" "$SCRIPT_DIR/mock_block_only.c" "$DBUS32"
         gcc -m32 -O2 -DUSE_MOCK_BLOCK_SHIM -L"$BUILD_TMP" -Wl,-rpath,"$BUILD_TMP" -Wl,--no-as-needed \
             -o "$BUILD_TMP/test_guard_real_dbus_filter" "$SCRIPT_DIR/test_guard_real_dbus.c" -lmock_block_only "$DBUS32"
-        rm -f /tmp/navi_tbt_guard.log /tmp/aa_nav_active
+        rm -f /tmp/navi_tbt_guard.log /tmp/aa_nav_active /tmp/aa_session_active
         DBUS_FATAL_WARNINGS=1 LD_PRELOAD="$BUILD_TMP/libnavi_tbt_guard.so" "$BUILD_TMP/test_guard_real_dbus_filter"
 
         echo "=== 8b. REAL libdbus-1.so.3 BRIDGE 0x490 INTERCEPT vs 0x485 PASS Test ==="
         gcc -m32 -O2 -L"$BUILD_TMP" -Wl,-rpath,"$BUILD_TMP" -Wl,--no-as-needed \
             -o "$BUILD_TMP/test_bridge_real_dbus" "$SCRIPT_DIR/test_bridge_real_dbus.c" -lmock_block_only "$DBUS32"
-        rm -f /tmp/aa_hud_bridge.log /tmp/aa_nav_active /tmp/oem_compass /tmp/oem_searching
+        rm -f /tmp/aa_hud_bridge.log /tmp/aa_nav_active /tmp/aa_session_active /tmp/oem_compass /tmp/oem_searching
         DBUS_FATAL_WARNINGS=1 LD_PRELOAD="$BUILD_TMP/libaa_hud_bridge.so" "$BUILD_TMP/test_bridge_real_dbus"
     else
         echo "SKIP: $DBUS32 not found (install libdbus-1-3:i386 to run real D-Bus tests)."
     fi
 
-    rm -f /tmp/aa_hud_bridge.log /tmp/navi_tbt_guard.log /tmp/aa_nav_active /tmp/oem_compass /tmp/oem_searching
+    rm -f /tmp/aa_hud_bridge.log /tmp/navi_tbt_guard.log /tmp/aa_nav_active /tmp/aa_session_active /tmp/oem_compass /tmp/oem_searching
 fi
 
 cp -f "$BUILD_TMP/libaa_hud_bridge.so" "$OUT_DIR/libaa_hud_bridge.so"

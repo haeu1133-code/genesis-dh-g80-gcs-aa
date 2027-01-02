@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 
 typedef unsigned char u8;
 typedef unsigned int u32;
@@ -29,6 +30,9 @@ extern int mock_get_last_notify_cmd(void);
 extern unsigned char _ZN7iEngine20mnCheckEngineVersionEiPt(void *self, int api_ver, unsigned short *ver);
 extern int mock_get_eng_check_calls(void);
 
+/* Defined only in the -DNAVI_GUARD_TEST_HOOK build (libnavi_tbt_guard_test.so). */
+extern void navi_guard_test_set_v24_verified(int v) __attribute__((weak));
+
 extern int mock_read_can_pipe(void *buf, unsigned int len);
 extern int dbus_connection_send(void *conn, void *msg, u32 *serial);
 extern int dbus_connection_send_with_reply(void *conn, void *msg, void **pending_return, int timeout_ms);
@@ -46,6 +50,27 @@ static void set_active(int active) {
         (void)write(fd, s, 2);
         close(fd);
     }
+}
+
+static void set_session(int active) {
+    int fd = open("/tmp/aa_session_active", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) {
+        const char *s = active ? "1\n" : "0\n";
+        (void)write(fd, s, 2);
+        close(fd);
+    }
+}
+
+static int count_log_substr(const char *needle) {
+    FILE *lf = fopen("/tmp/navi_tbt_guard.log", "r");
+    if (!lf) return 0;
+    char lbuf[256];
+    int n = 0;
+    while (fgets(lbuf, sizeof(lbuf), lf)) {
+        if (strstr(lbuf, needle)) n++;
+    }
+    fclose(lf);
+    return n;
 }
 
 static char read_flag_file(const char *path) {
@@ -306,6 +331,135 @@ int main(void) {
             return 1;
         }
         printf("PASS: Case D iEngine::mnCheckEngineVersion bridged G80->DH key & rejected api_ver=2\n");
+    }
+
+    /* Case E: AA cruise session OEM TTS mute / restore state machine.
+     * Runs only with the -DNAVI_GUARD_TEST_HOOK test build, which lets this harness
+     * point APPNAVI_v24's main_app (+0x330 TTS flag) at mapped mock memory. */
+    if (navi_guard_test_set_v24_verified) {
+        void *sim = mmap((void *)0x085f0000U, 0x20000U, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (sim == MAP_FAILED) {
+            printf("FAIL: Case E mmap(0x085f0000) failed\n");
+            return 1;
+        }
+        u8 *fake_main = (u8 *)0x085f8000U;
+        *(void **)0x085fff00U = (void *)fake_main;
+        volatile int *p_en = (volatile int *)(fake_main + 0x330);
+        *p_en = 1;
+        navi_guard_test_set_v24_verified(1);
+
+        int can_fd2 = socket(29, SOCK_RAW, 1);
+        if (can_fd2 < 0) {
+            printf("FAIL: Case E mock PF_CAN socket failed\n");
+            return 1;
+        }
+        set_active(0);
+
+        /* E0: clear g_oem_route_override left over from Case B (session 1 -> 0 transition) */
+        set_session(1);
+        if (send_and_check_pipe_b0(can_fd2, 0x123, 0x00, 0x00, 1)) return 1;
+        if (*p_en != 1) {
+            printf("FAIL: Case E0 OEM route override should keep TTS enabled (got %d)\n", *p_en);
+            return 1;
+        }
+        set_session(0);
+        if (send_and_check_pipe_b0(can_fd2, 0x123, 0x00, 0x00, 1)) return 1;
+        if (*p_en != 1) {
+            printf("FAIL: Case E0 TTS should stay enabled after override reset (got %d)\n", *p_en);
+            return 1;
+        }
+
+        /* E1: AA session active & no OEM route -> mute TTS (+0x330 = 0) */
+        set_session(1);
+        if (send_and_check_pipe_b0(can_fd2, 0x123, 0x00, 0x00, 1)) return 1;
+        if (*p_en != 0) {
+            printf("FAIL: Case E1 TTS not muted during AA session (p_en=%d)\n", *p_en);
+            return 1;
+        }
+        if (count_log_substr("GUARD_MUTE_TTS reason=AA_SESSION_ACTIVE") != 1) {
+            printf("FAIL: Case E1 GUARD_MUTE_TTS log line missing\n");
+            return 1;
+        }
+        /* E2: repeated sync while still muted logs only once (idempotent) */
+        if (send_and_check_pipe_b0(can_fd2, 0x123, 0x00, 0x00, 1)) return 1;
+        if (*p_en != 0 || count_log_substr("GUARD_MUTE_TTS reason=AA_SESSION_ACTIVE") != 1) {
+            printf("FAIL: Case E2 mute not idempotent (p_en=%d logcnt=%d)\n",
+                   *p_en, count_log_substr("GUARD_MUTE_TTS reason=AA_SESSION_ACTIVE"));
+            return 1;
+        }
+        printf("PASS: Case E1/E2 AA session active muted OEM TTS (+0x330=0) idempotently\n");
+
+        /* E3: AA session 1 -> 0 restores TTS (+0x330 = 1) */
+        set_session(0);
+        if (send_and_check_pipe_b0(can_fd2, 0x123, 0x00, 0x00, 1)) return 1;
+        if (*p_en != 1) {
+            printf("FAIL: Case E3 TTS not restored on AA session 1->0 (p_en=%d)\n", *p_en);
+            return 1;
+        }
+        if (count_log_substr("GUARD_UNMUTE_TTS reason=AA_SESSION_1_TO_0") != 1) {
+            printf("FAIL: Case E3 GUARD_UNMUTE_TTS AA_SESSION_1_TO_0 log line missing\n");
+            return 1;
+        }
+        if (send_and_check_pipe_b0(can_fd2, 0x123, 0x00, 0x00, 1)) return 1;
+        if (*p_en != 1 || count_log_substr("GUARD_UNMUTE_TTS reason=AA_SESSION_1_TO_0") != 1) {
+            printf("FAIL: Case E3 unmute not idempotent (p_en=%d)\n", *p_en);
+            return 1;
+        }
+        printf("PASS: Case E3 AA session 1->0 restored OEM TTS (+0x330=1)\n");
+
+        /* E4: OEM route guidance (CAN 0x115 b0=0x09) while AA session active -> unmute & keep unmuted */
+        set_session(1);
+        if (send_and_check_pipe_b0(can_fd2, 0x123, 0x00, 0x00, 1)) return 1;
+        if (*p_en != 0) { printf("FAIL: Case E4 setup mute failed (p_en=%d)\n", *p_en); return 1; }
+        if (send_and_check_pipe_b0(can_fd2, 0x115, 0x09, 0x00, 1)) return 1;
+        if (*p_en != 1) {
+            printf("FAIL: Case E4 CAN 0x115=0x09 did not unmute OEM TTS (p_en=%d)\n", *p_en);
+            return 1;
+        }
+        if (count_log_substr("GUARD_UNMUTE_TTS reason=CAN_0x115_SEARCHING") != 1) {
+            printf("FAIL: Case E4 CAN_0x115_SEARCHING unmute log missing\n");
+            return 1;
+        }
+        if (send_and_check_pipe_b0(can_fd2, 0x123, 0x00, 0x00, 1)) return 1;
+        if (*p_en != 1) {
+            printf("FAIL: Case E4 OEM TTS was re-muted during OEM guidance (p_en=%d)\n", *p_en);
+            return 1;
+        }
+        printf("PASS: Case E4 OEM CAN 0x115=0x09 unmuted TTS and kept OEM TTS active during session\n");
+
+        /* E5: OEM route guidance (EVT_SET_ROUTE_GUIDE=1) while muted -> unmute, clear session flag */
+        set_session(0);
+        if (send_and_check_pipe_b0(can_fd2, 0x123, 0x00, 0x00, 1)) return 1; /* reset override */
+        set_session(1);
+        if (send_and_check_pipe_b0(can_fd2, 0x123, 0x00, 0x00, 1)) return 1;
+        if (*p_en != 0) { printf("FAIL: Case E5 setup mute failed (p_en=%d)\n", *p_en); return 1; }
+        struct FakeEvent ev2 = { 0xAFD, 1 };
+        _ZN13AppEngineBase16NotifyUISHCommonER5Event(NULL, &ev2);
+        if (*p_en != 1) {
+            printf("FAIL: Case E5 EVT_SET_ROUTE_GUIDE=1 did not unmute OEM TTS (p_en=%d)\n", *p_en);
+            return 1;
+        }
+        if (read_flag_file("/tmp/aa_session_active") != '0') {
+            printf("FAIL: Case E5 EVT_SET_ROUTE_GUIDE=1 did not clear /tmp/aa_session_active\n");
+            return 1;
+        }
+        if (count_log_substr("GUARD_UNMUTE_TTS reason=EVT_SET_ROUTE_GUIDE=1") != 1) {
+            printf("FAIL: Case E5 EVT_SET_ROUTE_GUIDE=1 unmute log missing\n");
+            return 1;
+        }
+        set_session(1);
+        if (send_and_check_pipe_b0(can_fd2, 0x123, 0x00, 0x00, 1)) return 1;
+        if (*p_en != 1) {
+            printf("FAIL: Case E5 OEM TTS was re-muted after EVT route override (p_en=%d)\n", *p_en);
+            return 1;
+        }
+        printf("PASS: Case E5 EVT_SET_ROUTE_GUIDE=1 unmuted TTS, cleared session flag, kept override\n");
+
+        close(can_fd2);
+        printf("AA_SESSION_MUTE_UNIT_TEST_PASS\n");
+    } else {
+        printf("SKIP: Case E AA session mute state machine (needs -DNAVI_GUARD_TEST_HOOK build)\n");
     }
 
     printf("GUARD_V49_UNIT_TEST_PASS\n");
